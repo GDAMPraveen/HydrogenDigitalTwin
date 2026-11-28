@@ -1,20 +1,33 @@
 # Uncertainty-Aware Explainable Digital Twin for Resilient Green Hydrogen Production (PEM Electrolysis)
 
-A modular, physics-informed AI digital twin for Proton Exchange Membrane (PEM) electrolyzers. Every incoming sensor packet is wrapped in a uniquely tagged **`TwinFrame`** and processed sequentially through five synchronized layers—**Physics → Hybrid Forecasting → Resilience & OOD → Uncertainty Quantification → Local XAI**—ensuring alerts, intervals, and explanations always correspond to the exact same operating state.
+A modular, physics-informed AI Digital Twin for a **1 MW Proton Exchange Membrane (PEM) Green Hydrogen plant** powered by Wind and Solar PV. Every incoming sensor packet is wrapped in a uniquely tagged **`TwinFrame`** and processed sequentially through five synchronized layers—**Physics → Hybrid Forecasting → Resilience & OOD → Uncertainty Quantification → Local XAI**—streaming live into an interactive **3D Industrial SCADA Dashboard** and **Streamlit Analytics App**.
 
 ---
 
-## Architecture
+## System Architecture
 
 ```text
+Wind + Solar PV + BESS → EMS Dispatch → PEM Stack → BoP & 350-Bar H₂ Storage
+                                           │
+                                           ▼
 Sensor Packet (frame_id, step_index, raw_sensors)
    └─► 1. Physics Engine        (Faraday's law, DC power, mass/thermal/water/gas balance)
    └─► 2. Hybrid Forecaster     (Physics-Residual HistGradientBoosting / Ridge, bounded >= 0)
    └─► 3. Resilience Layer      (Live sensor-fault detection + Isolation Forest OOD)
    └─► 4. Uncertainty Layer     (Adaptive Aleatoric CQR intervals + Epistemic OOD score)
    └─► 5. Local XAI Layer       (Per-frame root-cause attribution + LOEO permutation importance)
-   └─► Synchronized TwinFrame   (Streamlit Dashboard & audit logs)
+   └─► Synchronized TwinFrame   (FastAPI WebSocket → 3D React/Three.js SCADA | Streamlit | Reports)
 ```
+
+---
+
+## Key Capabilities
+
+* **Real-Time 3D Industrial SCADA (`frontend/`):** Interactive React + Three.js + Tailwind CSS facility featuring spinning wind turbines (tied to `wind_kw`), solar PV farm, ISO BESS container with live SoC indicator, PEM electrolyzer skid with status beacon, 350-bar H₂ storage vessels, deionized water tank, control room, and H₂ tube-trailer bay—synced to a dynamic day/night sky and camera presets.
+* **Live Streaming & Fault Injection (`src/api/`):** FastAPI + WebSocket server (`ws://.../ws/plant/stream`) with Play/Pause/Reset/Speed controls, live fault injection (`CURRENT_SENSOR_FAULT`, `HIGH_WIND_OOD`), real-time H₂ & voltage predictions with 90% CQR bounds, and per-frame XAI attribution.
+* **Electrolyzer-to-Storage Mass Balance (`src/plant/`):** Multi-day Wind + Solar plant simulator reconciling produced H₂, 1.5% PSA dryer purge loss, industrial offtake, and net stored mass at every 15-minute step.
+* **Date-Range Operational Reports:** Select any `From` → `To` date window to generate and download executive Markdown reports (`.md`) and daily CSV summaries with KPIs and operating-mode breakdowns.
+* **Cloud-Ready Deployment (`Dockerfile`):** Containerized FastAPI backend configured on port `8080` for **IBM Cloud Code Engine**.
 
 ---
 
@@ -40,8 +53,16 @@ Sensor Packet (frame_id, step_index, raw_sensors)
 
 ```text
 HydrogenDigitalTwin/
-├── app.py                              # Integrated Streamlit Digital Twin Dashboard
+├── app.py                              # Streamlit Benchmark & Real-Time Plotly Dashboard
+├── Dockerfile                          # IBM Cloud Code Engine container definition (port 8080)
+├── requirements.txt                    # Python dependencies
+├── frontend/                           # React + Vite + Tailwind + Three.js 3D SCADA UI
+│   └── src/
+│       ├── App.jsx                     # Responsive SCADA HUD, XAI, Mass Balance & Recharts
+│       └── PlantScene3D.jsx            # 3D Plant, Day/Night Sky, Camera Presets & Flow Pipes
 ├── src/
+│   ├── api/                            # FastAPI + WebSocket streaming server (server.py)
+│   ├── plant/                          # Wind/Solar grid, EMS/BESS, BoP/Storage, date-range reports
 │   ├── physics/                        # 7 validated PEM physics modules (Faraday, thermal, gas, water, etc.)
 │   ├── integration/                    # PEMPhysicsEngine + HybridPEMForecaster
 │   ├── forecasting/                    # Data prep, feature engineering, multi-horizon pipeline
@@ -57,18 +78,40 @@ HydrogenDigitalTwin/
 
 ## Quickstart
 
+### 1. Backend Setup & Test Suite
+
 ```bash
-# 1. Install dependencies
 pip install -r requirements.txt
 
-# 2. Run the full test suite (105 tests)
+# Run the full 105-test suite
 python -m pytest
 
-# 3. Launch the Digital Twin Dashboard
+# Start the FastAPI + WebSocket streaming server (port 8080)
+uvicorn src.api.server:app --reload --port 8080
+```
+
+* Interactive API docs: `http://127.0.0.1:8080/docs`
+* Health check: `http://127.0.0.1:8080/v1/health`
+
+### 2. Launch the 3D Industrial SCADA Frontend
+
+Open a second terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open **`http://localhost:5173`** in your browser.
+
+### 3. Optional: Launch the Streamlit Benchmark Dashboard
+
+```bash
 streamlit run app.py
 ```
 
-### Reproducing Benchmarks
+### 4. Reproducing LOEO Benchmarks
 
 ```bash
 python -m scripts.ridge_feature_ablation
@@ -76,4 +119,11 @@ python -m scripts.run_hybrid_loeo --horizons 1 3 5 10
 python -m scripts.run_uncertainty_loeo --horizons 1 3 5 10 --alpha 0.10
 python -m scripts.run_resilience_benchmark --horizon 1
 python -m scripts.run_xai_analysis --horizon 1 --repeats 5
+```
+
+### 5. Docker / IBM Cloud Code Engine
+
+```bash
+docker build -t pem-digital-twin .
+docker run -p 8080:8080 pem-digital-twin
 ```
