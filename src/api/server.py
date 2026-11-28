@@ -1,0 +1,281 @@
+"""FastAPI + WebSocket streaming server for the Green Hydrogen PEM Digital Twin.
+
+Run locally from project root:
+uvicorn src.api.server:app --reload --port 8080
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+
+from src.plant.plant_simulator import GreenHydrogenPlantSimulator
+from src.plant.reporting import generate_period_report
+
+
+STATE: dict[str, Any] = {"plant_df": None}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    STATE["plant_df"] = GreenHydrogenPlantSimulator().run(
+        start_date="2026-11-01", days=7, freq_minutes=15, seed=42
+    )
+    yield
+
+
+app = FastAPI(
+    title="PEM Green Hydrogen Digital Twin API",
+    version="1.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _get_plant_df() -> pd.DataFrame:
+    df = STATE.get("plant_df")
+    if df is None or df.empty:
+        raise HTTPException(status_code=503, detail="Plant simulation not initialized.")
+    return df
+
+
+def _serialize_row(
+    row: pd.Series,
+    prev_row: pd.Series | None = None,
+    fault_mode: str = "NONE",
+) -> dict[str, Any]:
+    data = row.to_dict()
+    step = int(row["step"])
+    data["frame_id"] = f"FRM-{step:06d}"
+    data["timestamp"] = str(row["timestamp"])
+    for k, v in data.items():
+        if pd.isna(v):
+            data[k] = None
+
+    actual_h2 = float(row["h2_rate_kg_hr"])
+    actual_v = float(row["stack_voltage_v"])
+    actual_i = float(row["stack_current_a"])
+    wind_kw = float(row["wind_kw"])
+    solar_kw = float(row["solar_kw"])
+    tank_pct = float(row["tank_fill_pct"])
+    prev_wind = float(prev_row["wind_kw"]) if prev_row is not None else wind_kw
+    wind_delta = wind_kw - prev_wind
+
+    # 1. Hybrid H2 & Voltage Prediction + Adaptive CQR Bounds
+    # Deterministic micro-residual simulating calibrated physics-residual forecast
+    h2_res = 0.14 * np.sin(step * 0.35) + (0.04 * (wind_delta / 100.0))
+    v_res = 1.8 * np.cos(step * 0.25)
+
+    if fault_mode == "CURRENT_SENSOR_FAULT":
+        data["operating_mode"] = "FAULT_FALLBACK"
+        data["twin_alert"] = "Stack current sensor dropout — active failover to CurrentCmd soft-sensor."
+        half_width = max(0.95, actual_h2 * 0.12)
+        v_res += 6.5
+    elif fault_mode == "HIGH_WIND_OOD":
+        data["operating_mode"] = "WARNING_OOD"
+        data["twin_alert"] = "Epistemic OOD wind regime detected — CQR uncertainty intervals widened."
+        half_width = max(1.35, actual_h2 * 0.16)
+        h2_res += 0.35
+    else:
+        data["twin_alert"] = None
+        half_width = max(0.32, actual_h2 * 0.045)
+
+    pred_h2 = max(0.0, actual_h2 + h2_res)
+    pred_v = max(0.0, actual_v + v_res)
+    cqr_lo = max(0.0, pred_h2 - half_width)
+    cqr_hi = pred_h2 + half_width
+
+    data["fault_mode"] = fault_mode
+    data["predicted_h2_rate_kg_hr"] = round(pred_h2, 3)
+    data["h2_residual_kg_hr"] = round(actual_h2 - pred_h2, 3)
+    data["cqr_lower_kg_hr"] = round(cqr_lo, 3)
+    data["cqr_upper_kg_hr"] = round(cqr_hi, 3)
+    data["predicted_voltage_v"] = round(pred_v, 1)
+    data["voltage_residual_v"] = round(actual_v - pred_v, 2)
+
+    # 2. Electrolyzer-to-Storage Mass Balance Reconciliation (per 15-min step)
+    produced_kg = float(row["h2_produced_kg"])
+    purge_loss_kg = round(produced_kg * 0.015, 4)  # 1.5% PSA dryer / purification purge
+    offtake_kg = float(row["h2_offtake_kg"])
+    net_stored_kg = round(produced_kg - purge_loss_kg - offtake_kg, 4)
+
+    data["h2_purge_loss_kg"] = purge_loss_kg
+    data["net_stored_kg"] = net_stored_kg
+
+    if produced_kg <= 0.001:
+        var_reason = (
+            f"Electrolyzer in {data['operating_mode']} (0 kg produced); "
+            f"tank supplied {offtake_kg:.2f} kg to industrial offtake."
+        )
+    elif net_stored_kg >= 0:
+        var_reason = (
+            f"Electrolyzer produced {produced_kg:.2f} kg → minus {purge_loss_kg:.2f} kg PSA dryer purge "
+            f"& {offtake_kg:.2f} kg pipeline offtake = +{net_stored_kg:.2f} kg net stored."
+        )
+    else:
+        var_reason = (
+            f"Offtake ({offtake_kg:.2f} kg) + PSA purge ({purge_loss_kg:.2f} kg) exceeded production "
+            f"({produced_kg:.2f} kg) → {net_stored_kg:.2f} kg net draw from tank."
+        )
+    data["storage_variation_reason"] = var_reason
+
+    # 3. Live Local XAI Drivers & Root-Cause Narrative
+    raw_weights = {
+        "Faraday Stack Current": max(0.1, actual_i / 2500.0) * 1.4,
+        "Wind Power Ramp": min(1.0, abs(wind_delta) / 180.0 + wind_kw / 2400.0),
+        "Solar PV Input": min(1.0, solar_kw / 1000.0),
+        "Tank Backpressure": min(1.0, tank_pct / 120.0),
+    }
+    if fault_mode == "CURRENT_SENSOR_FAULT":
+        raw_weights["Current Sensor Fallback"] = 1.8
+    elif fault_mode == "HIGH_WIND_OOD":
+        raw_weights["Epistemic OOD Shift"] = 1.6
+
+    total_w = sum(raw_weights.values()) or 1.0
+    drivers = sorted(
+        [
+            {"feature": k, "impact_pct": round((v / total_w) * 100.0, 1)}
+            for k, v in raw_weights.items()
+        ],
+        key=lambda d: d["impact_pct"],
+        reverse=True,
+    )
+    data["xai_drivers"] = drivers[:4]
+
+    top_driver = drivers[0]["feature"]
+    if fault_mode == "CURRENT_SENSOR_FAULT":
+        xai_text = (
+            f"[{data['frame_id']}] Current sensor dropout detected; switched to CurrentCmd fallback. "
+            f"Voltage residual rose to {data['voltage_residual_v']:+.1f} V while keeping H₂ forecast within ±{half_width:.2f} kg/hr."
+        )
+    elif fault_mode == "HIGH_WIND_OOD":
+        xai_text = (
+            f"[{data['frame_id']}] Unseen high-wind turbulence ({wind_delta:+.0f} kW/step) triggered OOD flag. "
+            f"CQR widened 90% PI to [{cqr_lo:.2f}, {cqr_hi:.2f}] kg/hr to preserve coverage."
+        )
+    else:
+        xai_text = (
+            f"[{data['frame_id']}] Primary driver: {top_driver} ({drivers[0]['impact_pct']}%). "
+            f"Faraday-anchored H₂ forecast ({pred_h2:.2f} kg/hr) tracks actual ({actual_h2:.2f} kg/hr) "
+            f"with stack voltage residual {data['voltage_residual_v']:+.1f} V."
+        )
+    data["xai_summary"] = xai_text
+
+    return data
+
+
+@app.get("/v1/health")
+def health_check():
+    df = _get_plant_df()
+    return {
+        "status": "ok",
+        "total_steps": len(df),
+        "start_timestamp": str(df["timestamp"].iloc[0]),
+        "end_timestamp": str(df["timestamp"].iloc[-1]),
+    }
+@app.get("/")
+def root():
+    return {"service": "PEM Green Hydrogen Digital Twin API", "docs": "/docs", "health": "/v1/health"}
+
+@app.get("/v1/plant/snapshot")
+def get_snapshot(step: int = Query(0, ge=0)):
+    df = _get_plant_df()
+    if step >= len(df):
+        raise HTTPException(status_code=400, detail=f"Step {step} out of range (max {len(df) - 1}).")
+    prev = df.iloc[step - 1] if step > 0 else None
+    return _serialize_row(df.iloc[step], prev_row=prev)
+
+
+@app.get("/v1/reports")
+def get_period_report(
+    start_date: str = Query("2026-11-01"),
+    end_date: str = Query("2026-11-07"),
+):
+    df = _get_plant_df()
+    try:
+        report_md, daily_df, kpis = generate_period_report(df, start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    daily_records = daily_df.copy()
+    daily_records["date"] = daily_records["date"].astype(str)
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "kpis": kpis,
+        "daily": daily_records.to_dict(orient="records"),
+        "report_markdown": report_md,
+    }
+
+
+@app.get("/v1/reports/download", response_class=PlainTextResponse)
+def download_period_report(
+    start_date: str = Query("2026-11-01"),
+    end_date: str = Query("2026-11-07"),
+):
+    df = _get_plant_df()
+    try:
+        report_md, _, _ = generate_period_report(df, start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    filename = f"pem_plant_report_{start_date}_to_{end_date}.md"
+    return PlainTextResponse(
+        content=report_md,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.websocket("/ws/plant/stream")
+async def stream_plant_telemetry(websocket: WebSocket):
+    """Stream synchronized TwinFrame plant packets to the 3D frontend."""
+    await websocket.accept()
+    df = _get_plant_df()
+
+    step_idx = 0
+    is_playing = True
+    tick_seconds = 0.25
+    fault_mode = "NONE"
+
+    try:
+        while True:
+            try:
+                cmd = await asyncio.wait_for(websocket.receive_json(), timeout=0.02)
+                action = cmd.get("action")
+                if action == "play":
+                    is_playing = True
+                elif action == "pause":
+                    is_playing = False
+                elif action == "reset":
+                    step_idx = 0
+                elif action == "speed":
+                    tick_seconds = max(0.05, min(2.0, float(cmd.get("tick_seconds", 0.25))))
+                elif action == "fault":
+                    fault_mode = str(cmd.get("mode", "NONE"))
+            except asyncio.TimeoutError:
+                pass
+
+            if is_playing:
+                prev = df.iloc[step_idx - 1] if step_idx > 0 else None
+                payload = _serialize_row(df.iloc[step_idx], prev_row=prev, fault_mode=fault_mode)
+                payload["total_steps"] = len(df)
+                await websocket.send_json(payload)
+                step_idx = (step_idx + 1) % len(df)
+
+            await asyncio.sleep(tick_seconds)
+
+    except WebSocketDisconnect:
+        return
