@@ -18,7 +18,7 @@ from fastapi.responses import PlainTextResponse
 from src.plant.plant_simulator import GreenHydrogenPlantSimulator
 from pydantic import BaseModel
 from src.copilot import WatsonxDiagnosticAdvisor
-from src.plant.reporting import generate_period_report
+from src.plant.reporting import generate_period_csv, generate_period_pdf, generate_period_report
 
 
 STATE: dict[str, Any] = {"plant_df": None}
@@ -245,6 +245,46 @@ def download_period_report(
 
 
 
+
+
+@app.get("/v1/reports/download/pdf")
+def download_period_report_pdf(
+    start_date: str = Query("2026-11-01"),
+    end_date: str = Query("2026-11-07"),
+):
+    df = _get_plant_df()
+    try:
+        pdf_bytes = generate_period_pdf(df, start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    filename = f"pem_plant_eda_report_{start_date}_to_{end_date}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/v1/reports/download/csv")
+def download_period_telemetry_csv(
+    start_date: str = Query("2026-11-01"),
+    end_date: str = Query("2026-11-07"),
+):
+    df = _get_plant_df()
+    try:
+        csv_bytes = generate_period_csv(df, start_date, end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    filename = f"pem_plant_telemetry_{start_date}_to_{end_date}.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 class DiagnoseRequest(BaseModel):
     step: int = 0
     fault_mode: str = "NONE"
@@ -297,6 +337,8 @@ async def stream_plant_telemetry(websocket: WebSocket):
                     is_playing = False
                 elif action == "reset":
                     step_idx = 0
+                elif action == "seek":
+                    step_idx = int(cmd.get("step", 0)) % len(df)
                 elif action == "speed":
                     tick_seconds = max(0.05, min(2.0, float(cmd.get("tick_seconds", 0.25))))
                 elif action == "fault":
