@@ -16,10 +16,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 
 from src.plant.plant_simulator import GreenHydrogenPlantSimulator
+from pydantic import BaseModel
+from src.copilot import WatsonxDiagnosticAdvisor
 from src.plant.reporting import generate_period_report
 
 
 STATE: dict[str, Any] = {"plant_df": None}
+ADVISOR = WatsonxDiagnosticAdvisor()
 
 
 @asynccontextmanager
@@ -185,6 +188,7 @@ def health_check():
         "total_steps": len(df),
         "start_timestamp": str(df["timestamp"].iloc[0]),
         "end_timestamp": str(df["timestamp"].iloc[-1]),
+        "copilot_enabled": ADVISOR.enabled,
     }
 @app.get("/")
 def root():
@@ -237,6 +241,38 @@ def download_period_report(
         content=report_md,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+
+
+class DiagnoseRequest(BaseModel):
+    step: int = 0
+    fault_mode: str = "NONE"
+
+
+@app.post("/v1/copilot/diagnose")
+def diagnose_frame(req: DiagnoseRequest):
+    df = _get_plant_df()
+    if req.step < 0 or req.step >= len(df):
+        raise HTTPException(status_code=400, detail=f"Step {req.step} out of range (max {len(df) - 1}).")
+    prev = df.iloc[req.step - 1] if req.step > 0 else None
+    payload = _serialize_row(df.iloc[req.step], prev_row=prev, fault_mode=req.fault_mode)
+    compact = {
+        "frame_id": payload["frame_id"],
+        "operating_mode": payload["operating_mode"],
+        "fault_mode": payload["fault_mode"],
+        "twin_alert": payload["twin_alert"],
+        "h2_rate_kg_hr": payload["h2_rate_kg_hr"],
+        "predicted_h2_rate_kg_hr": payload["predicted_h2_rate_kg_hr"],
+        "voltage_residual_v": payload["voltage_residual_v"],
+        "xai_drivers": payload["xai_drivers"],
+    }
+    note = ADVISOR.summarize_frame(compact)
+    return {
+        "frame_id": payload["frame_id"],
+        "source": "ibm_watsonx" if note else "local_fallback",
+        "diagnosis": note or payload["xai_summary"],
+    }
 
 
 @app.websocket("/ws/plant/stream")

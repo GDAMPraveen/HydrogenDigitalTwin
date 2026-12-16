@@ -28,8 +28,8 @@ import {
 } from "recharts";
 import PlantScene3D from "./PlantScene3D";
 
-const API_BASE = "http://127.0.0.1:8080";
-const WS_URL = "ws://127.0.0.1:8080/ws/plant/stream";
+const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8080";
+const WS_URL = import.meta.env.VITE_WS_URL || "ws://127.0.0.1:8080/ws/plant/stream";
 
 export default function App() {
   const wsRef = useRef(null);
@@ -43,6 +43,32 @@ export default function App() {
   const [selectedUnit, setSelectedUnit] = useState("PEM");
   const [startDate, setStartDate] = useState("2026-11-01");
   const [endDate, setEndDate] = useState("2026-11-07");
+  const [copilotNote, setCopilotNote] = useState(null);
+  const [copilotSource, setCopilotSource] = useState(null);
+  const [copilotLoading, setCopilotLoading] = useState(false);
+
+  const runCopilotDiagnose = async () => {
+    if (!telemetry) return;
+    setCopilotLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/v1/copilot/diagnose`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          step: telemetry.step ?? 0,
+          fault_mode: faultMode,
+        }),
+      });
+      const json = await res.json();
+      setCopilotNote(json.diagnosis ?? "No diagnosis returned.");
+      setCopilotSource(json.source ?? "local_fallback");
+    } catch {
+      setCopilotNote("Unable to reach diagnostic endpoint.");
+      setCopilotSource("error");
+    } finally {
+      setCopilotLoading(false);
+    }
+  };
 
   useEffect(() => {
     const ws = new WebSocket(WS_URL);
@@ -222,6 +248,25 @@ export default function App() {
                 <p className="text-xs text-slate-600 leading-relaxed bg-slate-50 border border-slate-100 rounded-xl p-2.5">
                   {telemetry?.xai_summary ?? "Waiting for synchronized TwinFrame..."}
                 </p>
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <button
+                    onClick={runCopilotDiagnose}
+                    disabled={!telemetry || copilotLoading}
+                    className="text-xs px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 transition"
+                  >
+                    {copilotLoading ? "Diagnosing..." : "Run watsonx Diagnosis"}
+                  </button>
+                  {copilotSource && (
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-50 text-emerald-700">
+                      {copilotSource}
+                    </span>
+                  )}
+                </div>
+                {copilotNote && (
+                  <p className="mt-2 text-xs text-slate-700 bg-indigo-50/60 border border-indigo-100 rounded-xl p-2.5">
+                    {copilotNote}
+                  </p>
+                )}
               </div>
               <div className="mt-3 space-y-2">
                 {(telemetry?.xai_drivers ?? []).map((d) => (
