@@ -36,3 +36,4 @@ reports/physics/nlr_production_rate_validation.csv
 .DS_Store
 Thumbs.db
 .vscode/
+.env
