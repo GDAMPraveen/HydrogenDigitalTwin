@@ -4,6 +4,19 @@ A modular, physics-informed AI Digital Twin for a **1 MW Proton Exchange Membran
 
 ---
 
+## Live Deployment
+
+| Component | Platform | Live Endpoint |
+| :--- | :--- | :--- |
+| **3D Industrial SCADA Dashboard** | Vercel (React + Vite + Three.js) | [https://hydrogen-digital-twin.vercel.app](https://hydrogen-digital-twin.vercel.app) |
+| **FastAPI + WebSocket Backend** | Render (Docker / Python 3.12) | [https://hydrogendigitaltwin.onrender.com](https://hydrogendigitaltwin.onrender.com) |
+| **API Health Check** | Render | [https://hydrogendigitaltwin.onrender.com/v1/health](https://hydrogendigitaltwin.onrender.com/v1/health) |
+| **Interactive API Docs (Swagger)** | Render | [https://hydrogendigitaltwin.onrender.com/docs](https://hydrogendigitaltwin.onrender.com/docs) |
+
+*(Note: The Render backend runs on the free tier and may take ~30 seconds to wake up on the first request.)*
+
+---
+
 ## System Architecture
 
 ```text
@@ -26,8 +39,9 @@ Sensor Packet (frame_id, step_index, raw_sensors)
 * **Real-Time 3D Industrial SCADA (`frontend/`):** Interactive React + Three.js + Tailwind CSS facility featuring spinning wind turbines (tied to `wind_kw`), solar PV farm, ISO BESS container with live SoC indicator, PEM electrolyzer skid with status beacon, 350-bar H₂ storage vessels, deionized water tank, control room, and H₂ tube-trailer bay—synced to a dynamic day/night sky and camera presets.
 * **Live Streaming & Fault Injection (`src/api/`):** FastAPI + WebSocket server (`ws://.../ws/plant/stream`) with Play/Pause/Reset/Speed controls, live fault injection (`CURRENT_SENSOR_FAULT`, `HIGH_WIND_OOD`), real-time H₂ & voltage predictions with 90% CQR bounds, and per-frame XAI attribution.
 * **Electrolyzer-to-Storage Mass Balance (`src/plant/`):** Multi-day Wind + Solar plant simulator reconciling produced H₂, 1.5% PSA dryer purge loss, industrial offtake, and net stored mass at every 15-minute step.
-* **Date-Range Operational Reports:** Select any `From` → `To` date window to generate and download executive Markdown reports (`.md`) and daily CSV summaries with KPIs and operating-mode breakdowns.
-* **Cloud-Ready Deployment (`Dockerfile`):** Containerized FastAPI backend configured on port `8080` for **IBM Cloud Code Engine**.
+* **Date-Range Operational Reports:** Select any `From` → `To` date window (up to 90 days) to dynamically simulate and download multi-page **EDA Audit PDFs** (`.pdf`), timestamped **telemetry CSVs** (`.csv`), and executive **Markdown reports** (`.md`).
+* **IBM watsonx.ai Diagnostic Copilot (`src/copilot/`):** On-demand operational root-cause diagnosis powered by `meta-llama/llama-3-3-70b-instruct` via the IBM watsonx.ai Sydney REST Chat API.
+* **Cloud-Ready Deployment (`Dockerfile`):** Containerized FastAPI + WebSocket backend deployed on **Render** with dynamic `PORT` support, paired with the 3D React/Vite frontend on **Vercel**.
 
 ---
 
