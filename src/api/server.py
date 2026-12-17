@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 
 from src.plant.plant_simulator import GreenHydrogenPlantSimulator
 from pydantic import BaseModel
@@ -225,12 +225,40 @@ def get_period_report(
     }
 
 
+
+def _get_period_df(start_date: str, end_date: str) -> pd.DataFrame:
+    try:
+        start_ts = pd.to_datetime(start_date).normalize()
+        end_ts = pd.to_datetime(end_date).normalize()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.") from exc
+
+    if end_ts < start_ts:
+        raise HTTPException(status_code=400, detail="end_date must be on or after start_date.")
+
+    days = int((end_ts - start_ts).days) + 1
+    if days > 90:
+        raise HTTPException(status_code=400, detail="Please select an interval of 90 days or fewer.")
+
+    cached = _get_plant_df()
+    ts = pd.to_datetime(cached["timestamp"])
+    if start_ts >= ts.min().normalize() and end_ts <= ts.max().normalize():
+        return cached
+
+    return GreenHydrogenPlantSimulator().run(
+        start_date=start_ts.strftime("%Y-%m-%d"),
+        days=days,
+        freq_minutes=15,
+        seed=42,
+    )
+
+
 @app.get("/v1/reports/download", response_class=PlainTextResponse)
 def download_period_report(
     start_date: str = Query("2026-11-01"),
     end_date: str = Query("2026-11-07"),
 ):
-    df = _get_plant_df()
+    df = _get_period_df(start_date, end_date)
     try:
         report_md, _, _ = generate_period_report(df, start_date, end_date)
     except ValueError as exc:
@@ -252,7 +280,7 @@ def download_period_report_pdf(
     start_date: str = Query("2026-11-01"),
     end_date: str = Query("2026-11-07"),
 ):
-    df = _get_plant_df()
+    df = _get_period_df(start_date, end_date)
     try:
         pdf_bytes = generate_period_pdf(df, start_date, end_date)
     except ValueError as exc:
@@ -271,7 +299,7 @@ def download_period_telemetry_csv(
     start_date: str = Query("2026-11-01"),
     end_date: str = Query("2026-11-07"),
 ):
-    df = _get_plant_df()
+    df = _get_period_df(start_date, end_date)
     try:
         csv_bytes = generate_period_csv(df, start_date, end_date)
     except ValueError as exc:
